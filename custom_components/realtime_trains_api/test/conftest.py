@@ -146,6 +146,7 @@ config_entries.HANDLERS = _HandlerRegistry()
 
 core.HomeAssistant = type("HomeAssistant", (object,), {})
 core.callback = _callback
+core.SupportsResponse = types.SimpleNamespace(OPTIONAL="optional")
 
 helpers.config_validation = config_validation
 helpers.typing = typing_mod
@@ -163,6 +164,7 @@ config_validation.time_period = MagicMock(name="time_period")
 
 aiohttp_client.async_get_clientsession = MagicMock(name="async_get_clientsession")
 entity_platform.AddEntitiesCallback = MagicMock(name="AddEntitiesCallback")
+entity_platform.async_get_current_platform = MagicMock(name="async_get_current_platform")
 
 sensor.PLATFORM_SCHEMA = MagicMock(name="PLATFORM_SCHEMA")
 sensor.SensorEntity = type("SensorEntity", (object,), {})

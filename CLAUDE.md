@@ -56,6 +56,9 @@ only.
   length…
 - `max_trains` — …that's this one. Defaults to `journey_data_for_next_X_trains`
   when that is set (historical behavior), else 10.
+- `refresh_days` — days the polling timer covers a query; the `refresh` action
+  (`coordinator.async_refresh_query`) works on any day. It must not restart
+  the timer, so it never calls `async_set_updated_data`.
 - `auto_adjust_scans` — back off polling to 30 min while a station has no
   departures at all.
 

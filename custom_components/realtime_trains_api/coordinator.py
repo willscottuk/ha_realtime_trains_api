@@ -21,11 +21,14 @@ from .const import (
     CONF_PLATFORMS_OF_INTEREST,
     CONF_LOOKBACK,
     CONF_PINNED_DEPARTURE,
+    CONF_REFRESH_DAYS,
     CONF_SENSORNAME,
     DEFAULT_LOOKBACK_MINUTES,
     DEFAULT_MAX_TRAINS,
     NO_TRAINS_BACKOFF_SECONDS,
     KB_STATUS_NOT_CONFIGURED,
+    REFRESH_DAYS_WEEKDAYS,
+    REFRESH_DAYS_WEEKENDS,
 )
 from .sensor_helpers import (
     build_query_key,
@@ -37,7 +40,7 @@ from .sensor_helpers import (
     build_calling_points,
     _primary_short_code,
 )
-from .normalization import coerce_time_offset, split_csv
+from .normalization import coerce_refresh_days, coerce_time_offset, split_csv
 from .rtt_api import (
     RealtimeTrainsApiAuthError,
     RealtimeTrainsApiClient,
@@ -70,6 +73,15 @@ RATE_LIMIT_RESERVE_FRACTION = 0.05
 # Journey-detail calls are budgeted as a rate measured over recent polls
 JOURNEY_CALL_RATE_WINDOW = timedelta(hours=2)
 JOURNEY_CALL_RATE_MIN_SPAN = timedelta(minutes=15)
+
+# A single query can't be refreshed on demand more often than this.
+ON_DEMAND_MIN_GAP_SECONDS = 60
+# A timer poll leaves out queries refreshed on demand this recently (or within
+# half the polling interval, if that is shorter).
+ON_DEMAND_FRESH_SECONDS = 120
+# On a day the timer doesn't cover, data fetched on demand is kept this long;
+# after that the sensor goes unavailable rather than listing departed trains.
+OFF_DAY_DATA_MAX_AGE = timedelta(minutes=30)
 
 def _delta_seconds(hhmm_datetime_a: datetime, hhmm_datetime_b: datetime) -> float:
     a_trunc = hhmm_datetime_a.replace(second=0, microsecond=0)
@@ -123,6 +135,12 @@ class RealtimeTrainsUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # (poll start, journey-detail calls that poll made) for recent polls
         self._journey_call_log: deque[tuple[datetime, int]] = deque()
         self.budget_limited = False
+
+        # Timer polls and on-demand refreshes take turns, so their API calls
+        # can be told apart and neither overwrites the other's results
+        self._fetch_lock = asyncio.Lock()
+        self._fetched_at: dict[str, datetime] = {}
+        self._on_demand_at: dict[str, datetime] = {}
 
     async def _async_refresh_token(self) -> bool:
         """Refresh the access token."""
@@ -361,7 +379,7 @@ class RealtimeTrainsUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         # lookup aren't mistaken for journey lookups
                         journey_made = max(0, journey - self._journey_count_at_last_poll)
                     else:
-                        journey_made = max(0, made - len(self.queries))
+                        journey_made = max(0, made - len(self._scheduled_queries(now)))
                     self._journey_call_log.append((self._last_poll_started, journey_made))
                 if made > 0:
                     # Rise straight to a bigger poll, decay slowly from one,
@@ -402,7 +420,29 @@ class RealtimeTrainsUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _max_calls_per_poll(self) -> int:
         """Most calls one poll can make: every location lookup plus every
         enrichment missing the journey cache at once."""
-        return sum(1 + (query.get(CONF_JOURNEYDATA, 0) or 0) for query in self.queries) or 1
+        return sum(self._max_query_calls(query) for query in self._scheduled_queries()) or 1
+
+    @staticmethod
+    def _max_query_calls(query: dict[str, Any]) -> int:
+        """Most calls one query can make: its lookup plus every enrichment."""
+        return 1 + (query.get(CONF_JOURNEYDATA, 0) or 0)
+
+    @staticmethod
+    def _is_scheduled(query: dict[str, Any], now: datetime) -> bool:
+        """Return True when the polling timer covers this query today."""
+        days = coerce_refresh_days(query.get(CONF_REFRESH_DAYS))
+        weekend = now.weekday() >= 5
+        if days == REFRESH_DAYS_WEEKDAYS:
+            return not weekend
+        if days == REFRESH_DAYS_WEEKENDS:
+            return weekend
+        return True
+
+    def _scheduled_queries(self, now: datetime | None = None) -> list[dict[str, Any]]:
+        """Return the queries the polling timer covers today."""
+        if now is None:
+            now = cast(datetime, dt_util.now()).astimezone(TIMEZONE)
+        return [query for query in self.queries if self._is_scheduled(query, now)]
 
     def _planned_polls(self, now: datetime, until: datetime) -> float:
         """Polls the configured schedule would make before `until` (none in quiet hours)."""
@@ -423,6 +463,29 @@ class RealtimeTrainsUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             active_seconds += 60
             moment += step
         return polls, active_seconds
+
+    @staticmethod
+    def _budget_windows(now_utc: datetime) -> dict[str, tuple[datetime, timedelta]]:
+        """Return the (start, length) of the current hour and day windows."""
+        return {
+            "hour": (now_utc.replace(minute=0, second=0, microsecond=0), timedelta(hours=1)),
+            "day": (now_utc.replace(hour=0, minute=0, second=0, microsecond=0), timedelta(days=1)),
+        }
+
+    def _window_budget(self, name: str, window_start: datetime) -> tuple[int, int] | None:
+        """Return (limit, remaining) calls for a window, or None if unknown."""
+        rate_limits = getattr(self.api, "rate_limits", None)
+        updated_at = getattr(self.api, "rate_limits_updated_at", None)
+        if not isinstance(rate_limits, dict) or not isinstance(updated_at, datetime):
+            return None
+        counts = rate_limits.get(name) or {}
+        limit = counts.get("limit")
+        remaining = counts.get("remaining")
+        if not isinstance(limit, int) or not isinstance(remaining, int) or limit <= 0:
+            return None
+        if updated_at < window_start:
+            remaining = limit  # the window has reset since we last heard
+        return limit, remaining
 
     def _budget_interval(self, now: datetime, target_interval: int) -> int:
         """Return a polling interval that keeps the hourly and daily budgets.
@@ -448,18 +511,11 @@ class RealtimeTrainsUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # a poll where every enriched train misses the cache still fits
         worst_case = max(self._max_calls_per_poll(), math.ceil(calls_per_poll))
 
-        windows = {
-            "hour": (now_utc.replace(minute=0, second=0, microsecond=0), timedelta(hours=1)),
-            "day": (now_utc.replace(hour=0, minute=0, second=0, microsecond=0), timedelta(days=1)),
-        }
-        for name, (window_start, length) in windows.items():
-            counts = rate_limits.get(name) or {}
-            limit = counts.get("limit")
-            remaining = counts.get("remaining")
-            if not isinstance(limit, int) or not isinstance(remaining, int) or limit <= 0:
+        for name, (window_start, length) in self._budget_windows(now_utc).items():
+            budget = self._window_budget(name, window_start)
+            if budget is None:
                 continue
-            if updated_at < window_start:
-                remaining = limit  # the window has reset since we last heard
+            limit, remaining = budget
             reset_at = window_start + length
             seconds_left = (reset_at - now_utc).total_seconds()
             reserve = max(math.ceil(limit * RATE_LIMIT_RESERVE_FRACTION), worst_case)
@@ -472,20 +528,21 @@ class RealtimeTrainsUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             planned, active_seconds = self._planned_schedule(
                 now, reset_at.astimezone(now.tzinfo or TIMEZONE)
             )
-            if journey_rate is None:
-                # Not measured yet: assume every poll costs the average
-                per_poll, for_polls = calls_per_poll, usable
-            else:
-                # Location lookups scale with polls; journey lookups with time
-                per_poll = float(len(self.queries) or 1)
+            # Price every poll at the average it has been costing
+            stretch = planned * calls_per_poll / usable
+            if journey_rate is not None:
+                # Or: location lookups scale with polls, journey lookups with
+                # time. Both are upper bounds, so the cheaper one is enough.
+                # Relying on this one alone would let a short burst of lookups
+                # (such as refilling the cache after a restart), projected over
+                # the rest of the day, leave next to nothing for polls and
+                # stretch the interval to hours.
+                per_poll = float(len(self._scheduled_queries(now)) or 1)
                 for_polls = usable - journey_rate * active_seconds
-                if for_polls < per_poll:
-                    # Journey lookups only happen when we poll, so sparse
-                    # polling can still fit: price each poll at the average
-                    per_poll, for_polls = calls_per_poll, usable
-            if planned * per_poll > for_polls:
-                stretched = target_interval * planned * per_poll / for_polls
-                interval = max(interval, min(stretched, seconds_left + 1))
+                if for_polls >= per_poll:
+                    stretch = min(stretch, planned * per_poll / for_polls)
+            if stretch > 1:
+                interval = max(interval, min(target_interval * stretch, seconds_left + 1))
 
         self.budget_limited = interval > target_interval
         if self.budget_limited:
@@ -880,8 +937,122 @@ class RealtimeTrainsUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         return next((err for err in results if err), None)
 
+    def _on_demand_refusal(self, query: dict[str, Any], now: datetime) -> str | None:
+        """Return why this query can't be refreshed on demand now, or None."""
+        if self._quiet_window_end(now) is not None:
+            return "quiet_hours"
+        fetched_at = self._fetched_at.get(self._query_key(query))
+        if (
+            fetched_at is not None
+            and (now - fetched_at).total_seconds() < ON_DEMAND_MIN_GAP_SECONDS
+        ):
+            return "too_soon"
+        cost = self._max_query_calls(query)
+        for name, (window_start, _) in self._budget_windows(now.astimezone(timezone.utc)).items():
+            budget = self._window_budget(name, window_start)
+            if budget is None:
+                continue
+            limit, remaining = budget
+            if remaining - cost < math.ceil(limit * RATE_LIMIT_RESERVE_FRACTION):
+                return "rate_budget"
+        return None
+
+    async def async_refresh_query(self, query_key: str) -> dict[str, Any]:
+        """Refresh one query now, leaving the others and the timer alone.
+
+        Returns whether it was refreshed and, if not, the reason. Refusals
+        and API errors don't raise, so an automation that refreshes often
+        isn't aborted by one; a rejected token starts reauthentication at the
+        next timer poll.
+        """
+        query = next((q for q in self.queries if self._query_key(q) == query_key), None)
+        if query is None:
+            return {"refreshed": False, "reason": "unknown_query"}
+
+        async with self._fetch_lock:
+            now = cast(datetime, dt_util.now()).astimezone(TIMEZONE)
+            reason = self._on_demand_refusal(query, now)
+            if reason is not None:
+                _LOGGER.debug("Not refreshing %s on demand: %s", query_key, reason)
+                return {"refreshed": False, "reason": reason}
+
+            counts_before = self._request_counts()
+            try:
+                _, result = await self._fetch_one_query(query, now)
+            except Exception as err:  # connection errors arrive unwrapped
+                if isinstance(err, RealtimeTrainsApiAuthError):
+                    reason = "auth_failed"
+                elif isinstance(err, RealtimeTrainsApiRateLimitError):
+                    reason = "rate_limited"
+                else:
+                    reason = "api_error"
+                _LOGGER.debug("On-demand refresh of %s failed: %s", query_key, err)
+                known = getattr(self, "data", None) or {}
+                if query_key in known:
+                    self.data = {**known, query_key: {**known[query_key], "data_stale": True}}
+                    self.async_update_listeners()
+                return {"refreshed": False, "reason": reason}
+            finally:
+                self._exclude_requests_since(counts_before)
+
+            result["data_stale"] = False
+            result["last_successful_update"] = now.isoformat()
+            self._fetched_at[query_key] = now
+            self._on_demand_at[query_key] = now
+            # Not async_set_updated_data: that restarts the polling timer, so
+            # refreshing one query often would keep postponing the others
+            self.data = {**(getattr(self, "data", None) or {}), query_key: result}
+            self.last_update_success = True
+            self.async_update_listeners()
+            return {"refreshed": True}
+
+    def _request_counts(self) -> tuple[Any, Any]:
+        """Return the API client's (total, journey) request counters."""
+        return (
+            getattr(self.api, "request_count", None),
+            getattr(self.api, "journey_request_count", None),
+        )
+
+    def _exclude_requests_since(self, before: tuple[Any, Any]) -> None:
+        """Keep calls made since `before` out of the timer polls' measured cost."""
+        total, journey = self._request_counts()
+        if self._request_count_at_last_poll is not None and isinstance(total, int):
+            self._request_count_at_last_poll += total - before[0]
+        if self._journey_count_at_last_poll is not None and isinstance(journey, int):
+            self._journey_count_at_last_poll += journey - before[1]
+
+    def _reusable_result(
+        self,
+        query: dict[str, Any],
+        previous: dict[str, Any],
+        now: datetime,
+        target_interval: int,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Return (whether a timer poll skips this query, the data it keeps)."""
+        query_key = self._query_key(query)
+        known = previous.get(query_key)
+        if not self._is_scheduled(query, now):
+            fetched_at = self._fetched_at.get(query_key)
+            recent = fetched_at is not None and now - fetched_at < OFF_DAY_DATA_MAX_AGE
+            return True, known if recent else None
+        on_demand_at = self._on_demand_at.get(query_key)
+        fresh_for = min(ON_DEMAND_FRESH_SECONDS, target_interval / 2)
+        if (
+            known is not None
+            and not known.get("data_stale")
+            and on_demand_at is not None
+            and (now - on_demand_at).total_seconds() <= fresh_for
+        ):
+            return True, known
+        return False, None
+
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data from API endpoint."""
+        async with self._fetch_lock:
+            return await self._async_poll()
+
+    async def _async_poll(self) -> dict[str, Any]:
+        """Fetch every query that is due; the caller holds the fetch lock."""
         now = cast(datetime, dt_util.now()).astimezone(TIMEZONE)
 
         # During quiet hours the API isn't called and sensors keep their last
@@ -901,6 +1072,7 @@ class RealtimeTrainsUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             target_interval = quiet_interval
         else:
             target_interval = self.peak_interval if self._is_peak(now) else self.off_peak_interval
+        configured_interval = target_interval
         target_interval = self._budget_interval(now, target_interval)
         self._set_polling_interval(target_interval)
 
@@ -917,6 +1089,11 @@ class RealtimeTrainsUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         for query in self.queries:
             query_key = self._query_key(query)
+            skip, kept = self._reusable_result(query, previous, now, configured_interval)
+            if skip:
+                if kept is not None:
+                    result_data[query_key] = kept
+                continue
             try:
                 query_key, query_result = await self._fetch_one_query(query, now)
             except RealtimeTrainsApiAuthError as err:
@@ -935,6 +1112,7 @@ class RealtimeTrainsUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             query_result["data_stale"] = False
             query_result["last_successful_update"] = now.isoformat()
             result_data[query_key] = query_result
+            self._fetched_at[query_key] = now
 
         if rate_limit_err is not None:
             backoff = (
@@ -966,6 +1144,7 @@ class RealtimeTrainsUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         if (
             self.auto_adjust_scans
+            and result_data
             and all(not result["next_trains"] for result in result_data.values())
         ):
             self._set_polling_interval(max(NO_TRAINS_BACKOFF_SECONDS, target_interval))

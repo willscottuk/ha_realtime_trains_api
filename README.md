@@ -103,6 +103,20 @@ Each sensor exposes attributes a dashboard can use to judge how fresh the data i
 - Polling paces itself to your RTT rate limits: requests are spaced to stay within the per-minute limit, and if your peak/off-peak intervals would spend more than the hourly or daily budget left, every interval is stretched by the same factor until the budget resets (`current_polling_interval` shows the result; diagnostics include `budget_limited` and `estimated_calls_per_poll`). Location lookups are budgeted per poll, but cached journey lookups are budgeted by the rate measured over the last couple of hours, since they depend on new trains appearing rather than on how often you poll. Enough of each budget is held back for one worst-case poll, where every enriched train misses the journey cache. The hourly and daily budgets come from the API's own counters, so they include calls made with the same token elsewhere (for example the blueprint or another Home Assistant). The per-minute spacing also honours the remaining count the API last reported, so calls from before a restart or from other clients slow it down too. Just after a restart it can't know about those until the first response comes back, so the very first request can still hit a rate-limit pause.
 - `data_stale` / `last_successful_update` — when the RTT API is down or rate-limited, the integration keeps serving the last-known departures (instead of the sensor going unavailable) and sets `data_stale: true` so a card can show a "last-known data" indicator.
 
+### Refreshing one query on demand
+
+The polling timer refreshes every query of an entry together. When one route matters more than the rest for a while (you're walking to the station), refresh just that sensor from an automation:
+
+```yaml
+action: realtime_trains_api.refresh
+target:
+  entity_id: sensor.next_train_from_ecr_to_vic
+```
+
+This fetches only that query and leaves the timer alone, so the other sensors keep their normal schedule; the next timer poll leaves out a query refreshed in the last two minutes. With `response_variable` the action returns `refreshed: true`, or `refreshed: false` and a `reason` for each sensor: `quiet_hours`, `too_soon` (under a minute since its last fetch), `rate_budget` (the last 5% of the hourly or daily budget is held back), or an API failure (`rate_limited`, `auth_failed`, `api_error`). None of these stop the automation.
+
+**Days to refresh automatically** (`refresh_days`: `all`, `weekdays` or `weekends`) on a query keeps the timer from spending calls on it on other days. On those days its sensor is unavailable, unless you refresh it on demand, which shows it for the next half hour or so.
+
 ### Quiet hours
 
 Set **Quiet hours** in the integration's polling settings (for example `00:30-05:30`, or `23:30-05:30` across midnight) to stop calling the RTT API overnight. During quiet hours sensors keep their last values and the next poll is scheduled for the end of the window. The one exception is starting or reloading Home Assistant during quiet hours: with no data yet, the integration fetches once so the sensors aren't unavailable all night, then waits for the window to end. Empty by default, so polling stays around the clock unless you set it. This saves a large share of a daily rate-limit budget.

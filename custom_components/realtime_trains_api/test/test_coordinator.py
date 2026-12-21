@@ -1104,3 +1104,194 @@ def test_journey_calls_are_counted_at_the_api_when_it_can():
     api.journey_request_count += 1
     coordinator._estimate_calls_per_poll(start + timedelta(minutes=10))
     assert [calls for _, calls in coordinator._journey_call_log] == [1]
+
+
+def test_budget_survives_the_cache_refill_after_a_restart():
+    """Replay of 2026-12-21: a restart at 08:26 led to a 12618 s interval."""
+    now = datetime(2026, 12, 21, 8, 42, 6, tzinfo=TIMEZONE)
+    for span in range(900, 1000, 10):
+        api, coordinator = _morning_budget_coordinator()
+        coordinator._calls_per_poll = 5.0
+        api.rate_limits["hour"]["remaining"] = 46
+        api.rate_limits["day"]["remaining"] = 800
+        api.rate_limits_updated_at = now.astimezone(timezone.utc)
+        # Refilling 8 trains' details, plus 5 more lookups, in ~15 minutes
+        coordinator._journey_call_log.append((now - timedelta(seconds=span), 13))
+
+        assert 60 <= coordinator._budget_interval(now, 60) <= 300
+
+
+# --- On-demand refresh and refresh days ---
+
+WEDNESDAY = "2026-12-16 12:00:00"
+SATURDAY = "2026-12-19 12:00:00"
+VIC = {"origin": "ECR", "destination": "VIC"}
+LBG = {"origin": "ECR", "destination": "LBG"}
+VIC_KEY = RealtimeTrainsUpdateCoordinator._query_key(VIC)
+LBG_KEY = RealtimeTrainsUpdateCoordinator._query_key(LBG)
+
+
+def _on_demand_coordinator(queries=None, **kwargs):
+    api = MagicMock()
+    api.request_count = 0
+    api.journey_request_count = 0
+    api.rate_limits = {}
+
+    async def fetch(*args, **kw):
+        api.request_count += 1
+        return {"services": []}
+
+    api.fetch_location_services = AsyncMock(side_effect=fetch)
+    kwargs.setdefault("peak_interval", 600)
+    kwargs.setdefault("off_peak_interval", 600)
+    coordinator = _make_coordinator(api, queries or [VIC, LBG], **kwargs)
+    coordinator.async_update_listeners = MagicMock()
+    coordinator.async_set_updated_data = MagicMock()
+    return api, coordinator
+
+
+def _fetched(api):
+    return [call.args[1] for call in api.fetch_location_services.call_args_list]
+
+
+@pytest.mark.asyncio
+async def test_on_demand_refresh_fetches_only_that_query():
+    api, coordinator = _on_demand_coordinator()
+    with freeze_time(WEDNESDAY) as clock:
+        coordinator.data = await coordinator._async_update_data()
+        lbg_before = coordinator.data[LBG_KEY]
+        interval = coordinator.current_polling_interval
+        api.fetch_location_services.reset_mock()
+
+        clock.tick(timedelta(minutes=4))
+        assert await coordinator.async_refresh_query(VIC_KEY) == {"refreshed": True}
+
+    assert _fetched(api) == ["VIC"]
+    assert coordinator.data[LBG_KEY] is lbg_before
+    assert "12:04" in coordinator.data[VIC_KEY]["last_successful_update"]
+    coordinator.async_update_listeners.assert_called_once()
+    # The timer isn't restarted, so the other queries' next poll isn't delayed
+    coordinator.async_set_updated_data.assert_not_called()
+    assert coordinator.current_polling_interval == interval
+
+
+@pytest.mark.asyncio
+async def test_on_demand_refresh_refusals():
+    api, coordinator = _on_demand_coordinator(quiet_windows=[(time(23, 30), time(4, 0))])
+    with freeze_time(WEDNESDAY) as clock:
+        assert (await coordinator.async_refresh_query("nope"))["reason"] == "unknown_query"
+        assert (await coordinator.async_refresh_query(VIC_KEY))["refreshed"] is True
+        clock.tick(timedelta(seconds=59))
+        assert (await coordinator.async_refresh_query(VIC_KEY))["reason"] == "too_soon"
+        assert (await coordinator.async_refresh_query(LBG_KEY))["refreshed"] is True
+
+        clock.tick(timedelta(seconds=1))
+        api.rate_limits_updated_at = datetime.now(timezone.utc)
+        api.rate_limits = {"hour": {"limit": 100, "remaining": 5}, "day": {"limit": 1000, "remaining": 900}}
+        assert (await coordinator.async_refresh_query(VIC_KEY))["reason"] == "rate_budget"
+        # The hour's budget comes back when the clock hour rolls over
+        clock.move_to("2026-12-16 13:00:01")
+        assert (await coordinator.async_refresh_query(VIC_KEY))["refreshed"] is True
+        # ...but not when the day's is what ran out
+        api.rate_limits["day"]["remaining"] = 50
+        clock.move_to("2026-12-16 14:00:01")
+        assert (await coordinator.async_refresh_query(VIC_KEY))["reason"] == "rate_budget"
+
+        clock.move_to("2026-12-16 23:45:00")
+        assert (await coordinator.async_refresh_query(VIC_KEY))["reason"] == "quiet_hours"
+    assert _fetched(api) == ["VIC", "LBG", "VIC"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (RealtimeTrainsApiAuthError("x"), "auth_failed"),
+        (RealtimeTrainsApiRateLimitError("x"), "rate_limited"),
+        (RealtimeTrainsApiError("x"), "api_error"),
+        (TimeoutError(), "api_error"),
+    ],
+)
+async def test_on_demand_refresh_failure_keeps_last_data(error, reason):
+    api, coordinator = _on_demand_coordinator()
+    api.async_get_access_token = AsyncMock()
+    with freeze_time(WEDNESDAY) as clock:
+        coordinator.data = await coordinator._async_update_data()
+        clock.tick(timedelta(minutes=5))
+        api.fetch_location_services.side_effect = error
+        assert await coordinator.async_refresh_query(VIC_KEY) == {"refreshed": False, "reason": reason}
+    assert coordinator.data[VIC_KEY]["data_stale"] is True
+    assert coordinator.data[LBG_KEY]["data_stale"] is False
+
+
+@pytest.mark.asyncio
+async def test_timer_poll_leaves_out_a_query_just_refreshed():
+    api, coordinator = _on_demand_coordinator()
+    with freeze_time(WEDNESDAY) as clock:
+        coordinator.data = await coordinator._async_update_data()
+        clock.tick(timedelta(minutes=8))
+        await coordinator.async_refresh_query(VIC_KEY)
+        vic = coordinator.data[VIC_KEY]
+        api.fetch_location_services.reset_mock()
+
+        clock.tick(timedelta(minutes=2))
+        coordinator.data = await coordinator._async_update_data()
+        assert _fetched(api) == ["LBG"]
+        assert coordinator.data[VIC_KEY] is vic
+
+        # No longer fresh at the next one
+        api.fetch_location_services.reset_mock()
+        clock.tick(timedelta(minutes=10))
+        coordinator.data = await coordinator._async_update_data()
+        assert _fetched(api) == ["VIC", "LBG"]
+
+
+@pytest.mark.asyncio
+async def test_on_demand_calls_do_not_inflate_the_measured_poll_cost():
+    api, coordinator = _on_demand_coordinator()
+    with freeze_time(WEDNESDAY) as clock:
+        for _ in range(3):
+            coordinator.data = await coordinator._async_update_data()
+            for _ in range(4):
+                clock.tick(timedelta(minutes=2))
+                await coordinator.async_refresh_query(VIC_KEY)
+            clock.tick(timedelta(minutes=5))
+        await coordinator._async_update_data()
+    assert coordinator.estimated_calls_per_poll == 2
+
+
+@pytest.mark.asyncio
+async def test_refresh_days():
+    weekday = {**VIC, "refresh_days": "weekdays"}
+    weekend = {**LBG, "refresh_days": "weekends"}
+    api, coordinator = _on_demand_coordinator([weekday, weekend])
+    with freeze_time(WEDNESDAY):
+        coordinator.data = await coordinator._async_update_data()
+    assert list(coordinator.data) == [VIC_KEY]
+    assert coordinator._max_calls_per_poll() == 1
+
+    with freeze_time(SATURDAY) as clock:
+        # Wednesday's trains aren't kept on the board
+        coordinator.data = await coordinator._async_update_data()
+        assert list(coordinator.data) == [LBG_KEY]
+
+        # An off-day query can still be refreshed on demand, and is kept a while
+        assert (await coordinator.async_refresh_query(VIC_KEY))["refreshed"] is True
+        clock.tick(timedelta(minutes=10))
+        coordinator.data = await coordinator._async_update_data()
+        assert set(coordinator.data) == {VIC_KEY, LBG_KEY}
+        clock.tick(timedelta(minutes=20))
+        coordinator.data = await coordinator._async_update_data()
+        assert list(coordinator.data) == [LBG_KEY]
+    assert _fetched(api) == ["VIC", "LBG", "VIC", "LBG", "LBG"]
+
+
+@pytest.mark.asyncio
+async def test_no_scheduled_queries_does_not_trigger_the_no_trains_backoff():
+    api, coordinator = _on_demand_coordinator(
+        [{**LBG, "refresh_days": "weekends"}], auto_adjust_scans=True
+    )
+    with freeze_time(WEDNESDAY):
+        assert await coordinator._async_update_data() == {}
+    api.fetch_location_services.assert_not_called()
+    assert coordinator.current_polling_interval == 600

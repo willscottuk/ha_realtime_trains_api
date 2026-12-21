@@ -36,6 +36,9 @@ from .const import (
     CONF_LOOKBACK,
     CONF_MAXTRAINS,
     CONF_PINNED_DEPARTURE,
+    CONF_REFRESH_DAYS,
+    DEFAULT_REFRESH_DAYS,
+    REFRESH_DAYS_OPTIONS,
     DEFAULT_LOOKBACK_MINUTES,
     HHMM_PATTERN,
     CONF_OPENLDBWS_TOKEN,
@@ -45,6 +48,7 @@ from .const import (
 from .normalization import (
     DEFAULT_TITLE,
     coerce_positive_int,
+    coerce_refresh_days,
     coerce_time_offset,
     parse_time_windows,
     scrub_legacy_title,
@@ -101,6 +105,9 @@ def _query_schema(
                 vol.Coerce(int), vol.Range(min=0, max=1440)
             ),
             vol.Optional(CONF_PINNED_DEPARTURE, default=defaults.get(CONF_PINNED_DEPARTURE, "")): cv.string,
+            vol.Optional(CONF_REFRESH_DAYS, default=defaults.get(CONF_REFRESH_DAYS, DEFAULT_REFRESH_DAYS)): vol.In(
+                REFRESH_DAYS_OPTIONS
+            ),
     }
     if include_add_another:
         schema[vol.Optional(FIELD_ADD_ANOTHER, default=False)] = bool
@@ -151,6 +158,7 @@ def _convert_query_input(user_input: dict[str, Any]) -> tuple[dict[str, Any], bo
         CONF_PLATFORMS_OF_INTEREST: platforms,
         CONF_LOOKBACK: lookback,
         CONF_PINNED_DEPARTURE: pinned,
+        CONF_REFRESH_DAYS: coerce_refresh_days(user_input.get(CONF_REFRESH_DAYS)),
     }
 
     return query, add_another, errors
@@ -169,6 +177,7 @@ def _query_form_defaults(raw_query: dict[str, Any]) -> dict[str, Any]:
         CONF_JOURNEYDATA: raw_query.get(CONF_JOURNEYDATA, 0),
         CONF_MAXTRAINS: raw_query.get(CONF_MAXTRAINS) or 0,
         CONF_PINNED_DEPARTURE: raw_query.get(CONF_PINNED_DEPARTURE) or "",
+        CONF_REFRESH_DAYS: coerce_refresh_days(raw_query.get(CONF_REFRESH_DAYS)),
         FIELD_TIME_OFFSET: minutes,
         FIELD_PLATFORMS: ", ".join(platforms),
         CONF_LOOKBACK: raw_query.get(CONF_LOOKBACK, DEFAULT_LOOKBACK_MINUTES),
@@ -315,6 +324,7 @@ class RealtimeTrainsConfigFlow(config_entries.ConfigFlow):
                     FIELD_TIME_OFFSET: query.get(CONF_TIMEOFFSET, 0),
                     FIELD_PLATFORMS: user_input.get(FIELD_PLATFORMS, ""),
                     CONF_LOOKBACK: user_input.get(CONF_LOOKBACK, DEFAULT_LOOKBACK_MINUTES),
+                    CONF_REFRESH_DAYS: query.get(CONF_REFRESH_DAYS),
                     FIELD_ADD_ANOTHER: add_another,
                 }
             else:
