@@ -297,6 +297,7 @@ def test_sensor_unavailable_when_its_query_has_no_data():
     )
 
     coordinator = MagicMock()
+    coordinator.is_off_day.return_value = False
     # Another query succeeded; this one failed before it ever had data
     coordinator.data = {"ECR_VIC_all_0_0": {"next_trains": [], "state": 5}}
 

@@ -30,6 +30,7 @@ All display clock times are normalized `"HH:MM"` 24-hour strings.
 | `journey_start` | string | Origin CRS code |
 | `journey_end` | string \| null | Destination CRS code; absent or null for station-wide queries |
 | `next_trains` | list[object] | See per-train fields below; always present, empty list when no departures exist |
+| `not_refreshed_today` | boolean | Present and `true` only on a day the query's `refresh_days` skips and with no recent on-demand refresh; `next_trains` is then empty because nothing was fetched, not because no trains run |
 | `platforms_of_interest` | list[string] | Only when a platform filter is set |
 | `pinned_train` | object \| null | The matching pinned train (same shape as a `next_trains` entry); only when `pinned_departure_time` is configured and matched |
 | `current_polling_interval` | integer | Active polling cadence in seconds |

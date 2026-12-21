@@ -80,7 +80,7 @@ ON_DEMAND_MIN_GAP_SECONDS = 60
 # half the polling interval, if that is shorter).
 ON_DEMAND_FRESH_SECONDS = 120
 # On a day the timer doesn't cover, data fetched on demand is kept this long;
-# after that the sensor goes unavailable rather than listing departed trains.
+# after that the sensor is emptied rather than listing departed trains.
 OFF_DAY_DATA_MAX_AGE = timedelta(minutes=30)
 
 def _delta_seconds(hhmm_datetime_a: datetime, hhmm_datetime_b: datetime) -> float:
@@ -437,6 +437,12 @@ class RealtimeTrainsUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if days == REFRESH_DAYS_WEEKENDS:
             return weekend
         return True
+
+    def is_off_day(self, query_key: str) -> bool:
+        """Return True when the timer covers no query with this key today."""
+        now = cast(datetime, dt_util.now()).astimezone(TIMEZONE)
+        matching = [query for query in self.queries if self._query_key(query) == query_key]
+        return bool(matching) and not any(self._is_scheduled(query, now) for query in matching)
 
     def _scheduled_queries(self, now: datetime | None = None) -> list[dict[str, Any]]:
         """Return the queries the polling timer covers today."""
@@ -1091,8 +1097,9 @@ class RealtimeTrainsUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             query_key = self._query_key(query)
             skip, kept = self._reusable_result(query, previous, now, configured_interval)
             if skip:
+                # Another query for the same route may already have fetched it
                 if kept is not None:
-                    result_data[query_key] = kept
+                    result_data.setdefault(query_key, kept)
                 continue
             try:
                 query_key, query_result = await self._fetch_one_query(query, now)

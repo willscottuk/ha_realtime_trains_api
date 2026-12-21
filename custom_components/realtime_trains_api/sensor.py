@@ -87,6 +87,7 @@ ATTR_DATA_STALE = "data_stale"
 ATTR_LAST_SUCCESSFUL_UPDATE = "last_successful_update"
 ATTR_ERROR = "error"
 ATTR_PINNED_TRAIN = "pinned_train"
+ATTR_NOT_REFRESHED_TODAY = "not_refreshed_today"
 
 TIMEZONE = ZoneInfo('Europe/London')
 
@@ -407,10 +408,15 @@ class RealtimeTrainLiveTrainTimeSensor(CoordinatorEntity, SensorEntity):
 
         Queries refresh independently, so another query's success can leave
         this one with no data at all; that must not read as an empty board.
+        On a day the timer skips this query it stays available with an unknown
+        state: Home Assistant doesn't run actions on unavailable entities, so
+        the `refresh` action could never reach it otherwise.
         """
         if not getattr(super(), "available", True):
             return False
-        return self._query_key in (getattr(self.coordinator, "data", None) or {})
+        if self._query_key in (getattr(self.coordinator, "data", None) or {}):
+            return True
+        return self.coordinator.is_off_day(self._query_key)
 
     @property
     def native_value(self):
@@ -455,6 +461,11 @@ class RealtimeTrainLiveTrainTimeSensor(CoordinatorEntity, SensorEntity):
             attrs[ATTR_KB_STATION_MENTION_COUNT] = data.get(ATTR_KB_STATION_MENTION_COUNT)
             attrs[ATTR_KB_SNAPSHOT_MENTION_COUNT] = data.get(ATTR_KB_SNAPSHOT_MENTION_COUNT)
         else:
+            attrs[ATTR_JOURNEY_START] = self._journey_start
+            if self._journey_end:
+                attrs[ATTR_JOURNEY_END] = self._journey_end
+            attrs[ATTR_NEXT_TRAINS] = []
+            attrs[ATTR_NOT_REFRESHED_TODAY] = True
             disruption_mgr = getattr(self.coordinator, "disruption_manager", None)
             if disruption_mgr:
                 attrs[ATTR_KB_CONNECTION_STATUS] = getattr(

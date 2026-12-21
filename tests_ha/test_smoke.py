@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 import re
+from zoneinfo import ZoneInfo
 
 import pytest
 from pytest_homeassistant_custom_component.common import (
@@ -227,5 +228,44 @@ async def test_options_flow_sets_refresh_days(hass: HomeAssistant, aioclient_moc
     )
     assert flow["type"] == "create_entry"
     assert flow["data"]["queries"][0]["refresh_days"] == "weekends"
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_refresh_action_reaches_a_sensor_on_its_off_day(
+    hass: HomeAssistant, aioclient_mock
+) -> None:
+    """HA skips unavailable entities, so an off-day sensor must stay available."""
+    aioclient_mock.get(LOCATION_URL, json=SERVICES_RESPONSE)
+    today = dt_util.now().astimezone(ZoneInfo("Europe/London"))
+    off_today = "weekdays" if today.weekday() >= 5 else "weekends"
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            "token": "test-token",
+            "refresh_token": "test-refresh-token",
+            "queries": [{"origin": "DFD", "destination": "CST", "refresh_days": off_today}],
+        },
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    board = "sensor.next_train_from_dfd_to_cst"
+    state = hass.states.get(board)
+    assert aioclient_mock.call_count == 0
+    assert state.state == "unknown"
+    assert state.attributes["next_trains"] == []
+    assert state.attributes["not_refreshed_today"] is True
+
+    response = await hass.services.async_call(
+        DOMAIN, "refresh", {"entity_id": board}, blocking=True, return_response=True
+    )
+    assert response[board] == {"refreshed": True}
+    state = hass.states.get(board)
+    assert float(state.state) > 0
+    assert len(state.attributes["next_trains"]) == 1
+    assert "not_refreshed_today" not in state.attributes
+
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()

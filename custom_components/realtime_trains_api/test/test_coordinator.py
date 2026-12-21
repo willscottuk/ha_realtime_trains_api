@@ -1295,3 +1295,33 @@ async def test_no_scheduled_queries_does_not_trigger_the_no_trains_backoff():
         assert await coordinator._async_update_data() == {}
     api.fetch_location_services.assert_not_called()
     assert coordinator.current_polling_interval == 600
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("days", [("weekdays", "weekends"), ("weekends", "weekdays")])
+async def test_same_route_with_different_days_shares_the_fresh_result(days):
+    queries = [{**VIC, "refresh_days": day} for day in days]
+    api, coordinator = _on_demand_coordinator(queries)
+    with freeze_time(WEDNESDAY) as clock:
+        coordinator.data = await coordinator._async_update_data()
+        clock.tick(timedelta(minutes=10))
+        coordinator.data = await coordinator._async_update_data()
+        assert coordinator.is_off_day(VIC_KEY) is False
+    assert _fetched(api) == ["VIC", "VIC"]
+    assert "12:10" in coordinator.data[VIC_KEY]["last_successful_update"]
+
+
+@pytest.mark.asyncio
+async def test_failure_after_token_refresh_does_not_empty_the_board():
+    api, coordinator = _on_demand_coordinator()
+    api.async_get_access_token = AsyncMock()
+    with freeze_time(WEDNESDAY) as clock:
+        coordinator.data = await coordinator._async_update_data()
+        clock.tick(timedelta(minutes=5))
+        api.fetch_location_services.side_effect = [
+            RealtimeTrainsApiAuthError("expired"),
+            RealtimeTrainsApiRateLimitError("x"),
+        ]
+        response = await coordinator.async_refresh_query(VIC_KEY)
+    assert response == {"refreshed": False, "reason": "rate_limited"}
+    assert coordinator.data[VIC_KEY]["data_stale"] is True

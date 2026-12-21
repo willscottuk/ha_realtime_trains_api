@@ -350,7 +350,11 @@ async def retry_with_auth_refresh(
     refresh: Callable[[], Awaitable[bool]],
     on_retry_error: Callable[[RealtimeTrainsApiError], None] | None = None,
 ) -> T | None:
-    """Retry a fetch once after refreshing auth."""
+    """Retry a fetch once after refreshing auth.
+
+    If the retry fails for another reason, the error goes to on_retry_error
+    and the result is None; without that callback it is raised.
+    """
     try:
         return await fetch()
     except RealtimeTrainsApiAuthError:
@@ -362,6 +366,7 @@ async def retry_with_auth_refresh(
         except RealtimeTrainsApiAuthError:
             raise
         except RealtimeTrainsApiError as err:
-            if on_retry_error is not None:
-                on_retry_error(err)
+            if on_retry_error is None:
+                raise
+            on_retry_error(err)
             return None

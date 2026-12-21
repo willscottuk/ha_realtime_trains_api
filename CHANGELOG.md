@@ -9,9 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `realtime_trains_api.refresh` action: refresh one departure sensor on demand without refreshing the others or delaying their next automatic refresh.
-- `refresh_days` query option (`all`, `weekdays`, `weekends`): days on which the polling timer refreshes a query. Defaults to every day.
+- `refresh_days` query option (`all`, `weekdays`, `weekends`): days on which the polling timer refreshes a query. Defaults to every day. On other days the sensor is `unknown`, with `not_refreshed_today: true`.
+
+### Changed
+- Requires Home Assistant 2023.12 or later, for actions that return a response.
 
 ### Fixed
+- A lookup that fails right after an access-token refresh keeps the last-known departures instead of showing an empty board.
 - Rate-limit pacing no longer stretches the polling interval to hours after a restart, when refilling the journey cache looked like the day's normal rate of lookups.
 
 ## [1.4.1] - 2026-09-28

@@ -115,7 +115,7 @@ target:
 
 This fetches only that query and leaves the timer alone, so the other sensors keep their normal schedule; the next timer poll leaves out a query refreshed in the last two minutes. With `response_variable` the action returns `refreshed: true`, or `refreshed: false` and a `reason` for each sensor: `quiet_hours`, `too_soon` (under a minute since its last fetch), `rate_budget` (the last 5% of the hourly or daily budget is held back), or an API failure (`rate_limited`, `auth_failed`, `api_error`). None of these stop the automation.
 
-**Days to refresh automatically** (`refresh_days`: `all`, `weekdays` or `weekends`) on a query keeps the timer from spending calls on it on other days. On those days its sensor is unavailable, unless you refresh it on demand, which shows it for the next half hour or so.
+**Days to refresh automatically** (`refresh_days`: `all`, `weekdays` or `weekends`) on a query keeps the timer from spending calls on it on other days. On those days its state is `unknown`, with no trains listed and `not_refreshed_today: true`, unless you refresh it on demand, which shows it for the next half hour or so (longer with long polling intervals or into quiet hours, as it is cleared by the next poll).
 
 ### Quiet hours
 
