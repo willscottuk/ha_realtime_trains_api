@@ -80,3 +80,12 @@ def test_scrub_legacy_title():
     assert scrub_legacy_title("Realtime Trains API") == DEFAULT_TITLE
     assert scrub_legacy_title("") == DEFAULT_TITLE
     assert scrub_legacy_title(None) == DEFAULT_TITLE
+
+
+def test_coerce_refresh_days():
+    from custom_components.realtime_trains_api.normalization import coerce_refresh_days
+
+    assert coerce_refresh_days("Weekdays ") == "weekdays"
+    assert coerce_refresh_days("weekends") == "weekends"
+    for unknown in (None, "", "all", "fridays"):
+        assert coerce_refresh_days(unknown) == "all"

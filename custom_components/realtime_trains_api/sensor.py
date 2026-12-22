@@ -11,7 +11,8 @@ from typing import Any, cast
 from homeassistant.components.sensor import PLATFORM_SCHEMA, SensorEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfTime
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, SupportsResponse
+from homeassistant.helpers import entity_platform
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -41,6 +42,10 @@ from .const import (
     CONF_LOOKBACK,
     CONF_MAXTRAINS,
     CONF_PINNED_DEPARTURE,
+    CONF_REFRESH_DAYS,
+    DEFAULT_REFRESH_DAYS,
+    REFRESH_DAYS_OPTIONS,
+    SERVICE_REFRESH,
     DEFAULT_LOOKBACK_MINUTES,
     HHMM_PATTERN,
     CONTRACT_VERSION,
@@ -82,6 +87,7 @@ ATTR_DATA_STALE = "data_stale"
 ATTR_LAST_SUCCESSFUL_UPDATE = "last_successful_update"
 ATTR_ERROR = "error"
 ATTR_PINNED_TRAIN = "pinned_train"
+ATTR_NOT_REFRESHED_TODAY = "not_refreshed_today"
 
 TIMEZONE = ZoneInfo('Europe/London')
 
@@ -97,6 +103,7 @@ _QUERY_SCHEME = vol.Schema(
         vol.Optional(CONF_LOOKBACK, default=DEFAULT_LOOKBACK_MINUTES): cv.positive_int,
         vol.Optional(CONF_MAXTRAINS): cv.positive_int,
         vol.Optional(CONF_PINNED_DEPARTURE): cv.string,
+        vol.Optional(CONF_REFRESH_DAYS, default=DEFAULT_REFRESH_DAYS): vol.In(REFRESH_DAYS_OPTIONS),
     }
 )
 
@@ -154,6 +161,16 @@ def _normalize_query(raw_query: Any) -> dict[str, Any]:
         CONF_MAXTRAINS: max_trains,
         CONF_PINNED_DEPARTURE: pinned,
     }
+
+
+def _register_refresh_service() -> None:
+    """Register the action that refreshes a single query's sensor on demand."""
+    entity_platform.async_get_current_platform().async_register_entity_service(
+        SERVICE_REFRESH,
+        {},
+        "async_refresh_query",
+        supports_response=SupportsResponse.OPTIONAL,
+    )
 
 
 async def async_setup_platform(
@@ -229,6 +246,7 @@ async def async_setup_platform(
 
     sensors.append(RealtimeTrainRateLimitSensor(coordinator, None))
 
+    _register_refresh_service()
     if sensors:
         async_add_entities(sensors)
 
@@ -295,6 +313,7 @@ async def async_setup_entry(
 
     sensors.append(RealtimeTrainRateLimitSensor(coordinator, entry.entry_id))
 
+    _register_refresh_service()
     if sensors:
         async_add_entities(sensors)
     else:
@@ -379,16 +398,25 @@ class RealtimeTrainLiveTrainTimeSensor(CoordinatorEntity, SensorEntity):
         else:
             self._attr_unique_id = None
 
+    async def async_refresh_query(self) -> dict[str, Any]:
+        """Refresh only this sensor's query (the `refresh` action)."""
+        return await self.coordinator.async_refresh_query(self._query_key)
+
     @property
     def available(self) -> bool:
         """Report unavailable while this query has never fetched successfully.
 
         Queries refresh independently, so another query's success can leave
         this one with no data at all; that must not read as an empty board.
+        On a day the timer skips this query it stays available with an unknown
+        state: Home Assistant doesn't run actions on unavailable entities, so
+        the `refresh` action could never reach it otherwise.
         """
         if not getattr(super(), "available", True):
             return False
-        return self._query_key in (getattr(self.coordinator, "data", None) or {})
+        if self._query_key in (getattr(self.coordinator, "data", None) or {}):
+            return True
+        return self.coordinator.is_off_day(self._query_key)
 
     @property
     def native_value(self):
@@ -433,6 +461,11 @@ class RealtimeTrainLiveTrainTimeSensor(CoordinatorEntity, SensorEntity):
             attrs[ATTR_KB_STATION_MENTION_COUNT] = data.get(ATTR_KB_STATION_MENTION_COUNT)
             attrs[ATTR_KB_SNAPSHOT_MENTION_COUNT] = data.get(ATTR_KB_SNAPSHOT_MENTION_COUNT)
         else:
+            attrs[ATTR_JOURNEY_START] = self._journey_start
+            if self._journey_end:
+                attrs[ATTR_JOURNEY_END] = self._journey_end
+            attrs[ATTR_NEXT_TRAINS] = []
+            attrs[ATTR_NOT_REFRESHED_TODAY] = True
             disruption_mgr = getattr(self.coordinator, "disruption_manager", None)
             if disruption_mgr:
                 attrs[ATTR_KB_CONNECTION_STATUS] = getattr(
@@ -491,6 +524,10 @@ class RealtimeTrainRateLimitSensor(CoordinatorEntity, SensorEntity):
             self._attr_unique_id = f"{entry_id}_rate_limit"
         else:
             self._attr_unique_id = None
+
+    async def async_refresh_query(self) -> dict[str, Any]:
+        """Answer the `refresh` action: this sensor has no departures to fetch."""
+        return {"refreshed": False, "reason": "not_a_departure_sensor"}
 
     @property
     def native_value(self):

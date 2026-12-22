@@ -26,7 +26,8 @@
                     "platforms_input": "Platforms of interest (comma separated)",
                     "lookback_minutes": "Lookback window (minutes)",
                     "add_another": "Add another query",
-                    "pinned_departure_time": "Pin a recurring train (HH:MM scheduled departure, optional)"
+                    "pinned_departure_time": "Pin a recurring train (HH:MM scheduled departure, optional)",
+                    "refresh_days": "Days to refresh automatically"
                 },
                 "description": "Currently added: {added}"
             },
@@ -86,7 +87,8 @@
                     "time_offset_minutes": "Time offset (minutes)",
                     "platforms_input": "Platforms of interest (comma separated)",
                     "lookback_minutes": "Lookback window (minutes)",
-                    "pinned_departure_time": "Pin a recurring train (HH:MM scheduled departure, optional)"
+                    "pinned_departure_time": "Pin a recurring train (HH:MM scheduled departure, optional)",
+                    "refresh_days": "Days to refresh automatically"
                 }
             },
             "edit_query": {
@@ -106,7 +108,8 @@
                     "time_offset_minutes": "Time offset (minutes)",
                     "platforms_input": "Platforms of interest (comma separated)",
                     "lookback_minutes": "Lookback window (minutes)",
-                    "pinned_departure_time": "Pin a recurring train (HH:MM scheduled departure, optional)"
+                    "pinned_departure_time": "Pin a recurring train (HH:MM scheduled departure, optional)",
+                    "refresh_days": "Days to refresh automatically"
                 }
             },
             "remove_query": {
@@ -121,6 +124,12 @@
             "required": "Required field.",
             "invalid_time_windows": "Invalid time windows. Use HH:MM-HH:MM, comma separated.",
             "invalid_pinned_time": "Invalid pinned departure time. Use HH:MM."
+        }
+    },
+    "services": {
+        "refresh": {
+            "name": "Refresh departures",
+            "description": "Refreshes only the targeted departure sensors now, without refreshing the others or delaying their next automatic refresh. Does nothing during quiet hours, within a minute of the sensor's last refresh, or when the rate-limit budget is nearly spent."
         }
     }
 }

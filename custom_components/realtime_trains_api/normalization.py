@@ -7,6 +7,8 @@ import hashlib
 import re
 from typing import Any
 
+from .const import DEFAULT_REFRESH_DAYS, REFRESH_DAYS_OPTIONS
+
 DEFAULT_TITLE = "Realtime Trains API"
 LEGACY_TITLE_PATTERN = re.compile(r"^Realtime Trains API \([^()\n]{5}\.\.\.\)$")
 
@@ -52,6 +54,12 @@ def coerce_positive_int(value: Any) -> int:
     except (TypeError, ValueError):
         return 0
     return max(0, number)
+
+
+def coerce_refresh_days(value: Any) -> str:
+    """Return a known refresh-days value, falling back to every day."""
+    text = str(value).strip().lower() if value else DEFAULT_REFRESH_DAYS
+    return text if text in REFRESH_DAYS_OPTIONS else DEFAULT_REFRESH_DAYS
 
 
 def coerce_time_offset(value: Any, default: timedelta) -> timedelta:

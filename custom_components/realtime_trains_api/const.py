@@ -18,6 +18,20 @@ CONF_TIMEOFFSET = "time_offset"
 CONF_PLATFORMS_OF_INTEREST = "platforms_of_interest"
 CONF_LOOKBACK = "lookback_minutes"
 CONF_PINNED_DEPARTURE = "pinned_departure_time"
+CONF_REFRESH_DAYS = "refresh_days"
+
+# Days on which the polling timer refreshes a query
+REFRESH_DAYS_ALL = "all"
+REFRESH_DAYS_WEEKDAYS = "weekdays"
+REFRESH_DAYS_WEEKENDS = "weekends"
+REFRESH_DAYS_OPTIONS = {
+    REFRESH_DAYS_ALL: "Every day",
+    REFRESH_DAYS_WEEKDAYS: "Weekdays (Mon-Fri)",
+    REFRESH_DAYS_WEEKENDS: "Weekends (Sat-Sun)",
+}
+DEFAULT_REFRESH_DAYS = REFRESH_DAYS_ALL
+
+SERVICE_REFRESH = "refresh"
 
 CRS_CODE_PATTERN = re.compile(r"^[A-Z]{3}$")
 HHMM_PATTERN = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
